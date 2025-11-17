@@ -1,0 +1,670 @@
+<!doctype html>
+<html>
+<head>
+<meta charset="utf-8" />
+<title>4K Mini Adventure — Controlled Player</title>
+<meta name="viewport" content="width=device-width,initial-scale=1" />
+<style>
+  html,body { height:100%; margin:0; background:#0b1220; }
+  #gameContainer { width:100%; height:100%; display:flex; align-items:center; justify-content:center; }
+  canvas { 
+    /* canvas will be scaled to fit the window while using an internal 4K buffer */
+    width:100%;
+    height:100%;
+    max-width:100%;
+    max-height:100%;
+    display:block;
+    image-rendering: optimizeQuality;
+    background: linear-gradient(#07111a,#08121d 60%, #051019);
+  }
+  #ui {
+    position:fixed; left:12px; top:12px; color:#cfe7ff; font-family:Inter,Arial,Helvetica,sans-serif;
+    text-shadow:0 1px 0 rgba(0,0,0,.6);
+    pointer-events:none;
+  }
+  #hint { position:fixed; right:12px; bottom:12px; color:#dfe; font-family:Inter,Arial; opacity:.85; font-size:14px; }
+  button#toggleFull { position:fixed; right:12px; top:12px; z-index:10; }
+</style>
+</head>
+<body>
+<div id="gameContainer">
+  <canvas id="game"></canvas>
+</div>
+
+<div id="ui">
+  <div id="stats">HP: —  Gold: 0  Enemies: 0</div>
+</div>
+<div id="hint">WASD/Arrows to move • Mouse to aim • Left click to shoot magic • Space to dash • P to pause</div>
+<button id="toggleFull">Toggle Fullscreen</button>
+
+<script>
+/* -------------------------
+   4K Mini Adventure Game
+   - Internal render size: 3840 x 2160 (4K)
+   - Scales to fit the browser window
+   - Procedural high-quality visuals, no external assets
+   ------------------------- */
+
+/* If you want higher performance on low-end machines, set LOW_QUALITY=true */
+const LOW_QUALITY = false; // set true if performance poor
+
+// Internal 4K buffer (or lower if LOW_QUALITY)
+const INTERNAL_WIDTH  = LOW_QUALITY ? 1920 : 3840;
+const INTERNAL_HEIGHT = LOW_QUALITY ? 1080 : 2160;
+
+const canvas = document.getElementById('game');
+const ctx = canvas.getContext('2d', { alpha: false });
+
+let devicePR = window.devicePixelRatio || 1;
+let internalW = INTERNAL_WIDTH;
+let internalH = INTERNAL_HEIGHT;
+
+// camera & world
+const world = { width: 8000, height: 5000 };
+
+// input
+const keys = {};
+let mouse = { x:0,y:0, down:false };
+
+// game state
+let player = {
+  x: world.width/2, y: world.height/2,
+  r: 40,
+  speed: 520, // px/sec
+  hp: 100,
+  maxHp: 100,
+  gold: 0,
+  dashCooldown: 0
+};
+
+let bullets = [];
+let enemies = [];
+let particles = [];
+let treasures = [];
+let lastTime = performance.now();
+let paused = false;
+let spawnTimer = 0;
+
+// util
+function clamp(v,a,b){ return Math.max(a,Math.min(b,v)); }
+function rand(min,max){ return Math.random()*(max-min)+min; }
+function vecLen(x,y){ return Math.sqrt(x*x+y*y); }
+
+// initialize canvas size to internal resolution and scale via CSS
+function resize() {
+  // scale internal buffer based on devicePixelRatio to keep crispness
+  devicePR = window.devicePixelRatio || 1;
+  const scale = 1; // we control internal resolution directly
+  canvas.width = internalW * scale;
+  canvas.height = internalH * scale;
+  canvas.style.width = window.innerWidth + 'px';
+  canvas.style.height = window.innerHeight + 'px';
+  ctx.setTransform(1,0,0,1,0,0); // reset transforms
+  ctx.imageSmoothingEnabled = true;
+  ctx.imageSmoothingQuality = 'high';
+}
+window.addEventListener('resize', resize);
+resize();
+
+// fullscreen toggle
+document.getElementById('toggleFull').addEventListener('click', ()=> {
+  if (!document.fullscreenElement) document.documentElement.requestFullscreen();
+  else document.exitFullscreen();
+});
+
+// input handlers
+window.addEventListener('keydown', e => { keys[e.key.toLowerCase()] = true; if(e.key==='p' || e.key==='P') paused = !paused; });
+window.addEventListener('keyup', e => { delete keys[e.key.toLowerCase()]; });
+canvas.addEventListener('mousemove', e => {
+  const rect = canvas.getBoundingClientRect();
+  // map mouse to internal canvas coordinates
+  const scaleX = canvas.width / rect.width;
+  const scaleY = canvas.height / rect.height;
+  mouse.x = (e.clientX - rect.left) * scaleX;
+  mouse.y = (e.clientY - rect.top) * scaleY;
+});
+canvas.addEventListener('mousedown', e => { mouse.down = true; shootMagic(); });
+canvas.addEventListener('mouseup', e => { mouse.down = false; });
+window.addEventListener('blur', ()=>{ for (let k in keys) delete keys[k]; mouse.down=false; });
+
+// gamepad support (optional)
+function pollGamepad() {
+  const gps = navigator.getGamepads ? navigator.getGamepads() : [];
+  if (gps[0]) {
+    const gp = gps[0];
+    // left stick
+    const lx = gp.axes[0], ly = gp.axes[1];
+    if (Math.abs(lx)>0.15 || Math.abs(ly)>0.15) {
+      keys['gamepad'] = { x: lx, y: ly };
+    } else delete keys['gamepad'];
+    // face buttons
+    if (gp.buttons[0]?.pressed) keys['space'] = true; else delete keys['space']; // A
+    if (gp.buttons[1]?.pressed) mouse.down = true; else mouse.down = false; // B as shoot
+  }
+}
+
+// spawn enemies, treasures
+function spawnEnemy() {
+  const ex = rand(200, world.width-200);
+  const ey = rand(200, world.height-200);
+  enemies.push({
+    x: ex, y: ey,
+    r: rand(28,48),
+    hp: rand(30,80),
+    speed: rand(90,160),
+    color: `hsl(${rand(0,60)},60%,${rand(30,55)}%)`
+  });
+}
+function spawnTreasure(x,y) {
+  treasures.push({ x, y, r: 26, taken:false, value: Math.floor(rand(8,45)) });
+}
+
+// shooting
+function shootMagic() {
+  const now = performance.now();
+  // limit rate
+  if (!player.lastShot || now - player.lastShot > 220) {
+    // compute world mouse position (camera converts screen->world)
+    // We'll get camera in render loop, so store a temp target
+    const t = screenToWorld(mouse.x, mouse.y);
+    const ang = Math.atan2(t.y - player.y, t.x - player.x);
+    const speed = 1200;
+    bullets.push({
+      x: player.x + Math.cos(ang)*(player.r+12),
+      y: player.y + Math.sin(ang)*(player.r+12),
+      vx: Math.cos(ang)*speed,
+      vy: Math.sin(ang)*speed,
+      r: 12,
+      life: 220
+    });
+    player.lastShot = now;
+    // magic particle burst
+    for (let i=0;i<14;i++){
+      const a = ang + rand(-0.8,0.8);
+      particles.push({
+        x: player.x, y: player.y,
+        vx: Math.cos(a)*rand(200,700), vy: Math.sin(a)*rand(200,700),
+        life: rand(400,900), size: rand(4,10), col:`hsl(${rand(180,260)},80%,60%)`
+      });
+    }
+  }
+}
+
+// convert screen (internal canvas) coords to world coords using camera transform
+let cam = { x:0,y:0, w:internalW, h:internalH, shake:0 };
+function screenToWorld(sx, sy) {
+  return { x: cam.x - cam.w/2 + sx, y: cam.y - cam.h/2 + sy };
+}
+
+// update loop
+function update(dt) {
+  if (paused) return;
+
+  // gamepad poll
+  pollGamepad();
+
+  // movement input
+  let mx=0,my=0;
+  if (keys['w']||keys['arrowup']) my -= 1;
+  if (keys['s']||keys['arrowdown']) my += 1;
+  if (keys['a']||keys['arrowleft']) mx -= 1;
+  if (keys['d']||keys['arrowright']) mx += 1;
+  if (keys['gamepad']) { mx += keys['gamepad'].x; my += keys['gamepad'].y; }
+
+  // normalize
+  if (mx!==0 || my!==0) {
+    const L = Math.sqrt(mx*mx + my*my);
+    mx /= L; my /= L;
+  }
+
+  // dash (space)
+  if (keys[' '] || keys['space']) {
+    if (!player.dashing && player.dashCooldown <= 0) {
+      player.dashing = 0.18; // dash duration
+      player.dashCooldown = 0.8; // cooldown
+      // dash particles
+      for (let i=0;i<18;i++){
+        particles.push({
+          x: player.x, y: player.y,
+          vx: rand(-500,500), vy: rand(-500,500),
+          life: rand(300,600), size: rand(3,8), col:`rgba(255,255,255,${rand(.3,.9)})`
+        });
+      }
+    }
+  }
+
+  // velocity
+  let speed = player.speed * (player.dashing ? 2.6 : 1);
+  player.x += mx * speed * dt;
+  player.y += my * speed * dt;
+
+  player.x = clamp(player.x, 60, world.width-60);
+  player.y = clamp(player.y, 60, world.height-60);
+
+  // dash timers
+  if (player.dashing) {
+    player.dashing -= dt;
+    if (player.dashing <= 0) player.dashing = 0;
+  } else {
+    player.dashCooldown -= dt;
+    player.dashCooldown = Math.max(0, player.dashCooldown);
+  }
+
+  // spawn rules
+  spawnTimer += dt;
+  if (spawnTimer > 2.0) {
+    spawnTimer = 0;
+    if (enemies.length < 8) spawnEnemy();
+    // spawn treasure occasionally
+    if (Math.random() < 0.25) spawnTreasure(rand(200, world.width-200), rand(200, world.height-200));
+  }
+
+  // bullets update
+  for (let i = bullets.length-1; i>=0; i--) {
+    const b = bullets[i];
+    b.x += b.vx * dt;
+    b.y += b.vy * dt;
+    b.life -= dt*1000;
+    if (b.life <= 0) { bullets.splice(i,1); continue; }
+
+    // collide with enemies
+    for (let j = enemies.length-1; j>=0; j--) {
+      const e = enemies[j];
+      const dx = e.x - b.x, dy = e.y - b.y;
+      const d2 = dx*dx + dy*dy;
+      const rSum = (e.r + b.r);
+      if (d2 < rSum*rSum) {
+        // hit
+        const dmg = Math.floor(rand(12,34));
+        e.hp -= dmg;
+        // particle burst
+        for (let p=0;p<10;p++) {
+          particles.push({
+            x: b.x, y: b.y,
+            vx: rand(-250,250), vy: rand(-250,250),
+            life: rand(300,700), size: rand(3,9),
+            col: `hsl(${rand(20,40)},80%,${rand(45,65)}%)`
+          });
+        }
+        bullets.splice(i,1);
+        if (e.hp <= 0) {
+          // drop gold
+          player.gold += Math.floor(rand(4,16));
+          // enemy death particles
+          for (let p=0;p<28;p++) {
+            particles.push({
+              x: e.x, y: e.y,
+              vx: rand(-500,500), vy: rand(-500,500),
+              life: rand(400,1000), size: rand(5,14), col: e.color
+            });
+          }
+          enemies.splice(j,1);
+          cam.shake = 8;
+        }
+        break;
+      }
+    }
+  }
+
+  // enemies chase player
+  enemies.forEach(e => {
+    const dx = player.x - e.x, dy = player.y - e.y;
+    const d = Math.sqrt(dx*dx + dy*dy);
+    if (d > 1) {
+      const nx = dx/d, ny = dy/d;
+      e.x += nx * e.speed * dt * (1 + Math.min(0.6, enemies.length*0.02));
+      e.y += ny * e.speed * dt * (1 + Math.min(0.6, enemies.length*0.02));
+    }
+    // contact damage
+    if (d < e.r + player.r*0.75) {
+      const hit = rand(6,14) * dt * 14; // damage over time small
+      player.hp -= hit;
+      // tiny particles when hit
+      particles.push({ x: player.x+rand(-6,6), y: player.y+rand(-6,6), vx: rand(-60,60), vy: rand(-60,60), life:270, size:rand(2,5), col:`rgba(255,80,80,0.9)`});
+      cam.shake = 2;
+    }
+  });
+
+  // treasures pickup
+  for (let i=treasures.length-1;i>=0;i--){
+    const t = treasures[i];
+    const d2 = (t.x-player.x)*(t.x-player.x) + (t.y-player.y)*(t.y-player.y);
+    if (d2 < (t.r + player.r)*(t.r + player.r)) {
+      player.gold += t.value;
+      // sparkle
+      for (let p=0;p<18;p++){
+        particles.push({
+          x: t.x, y: t.y, vx: rand(-200,200), vy: rand(-200,200),
+          life: rand(300,800), size: rand(3,8), col:`hsl(${rand(40,60)},90%,${rand(55,70)}%)`
+        });
+      }
+      treasures.splice(i,1);
+    }
+  }
+
+  // particles update
+  for (let i=particles.length-1;i>=0;i--) {
+    const p = particles[i];
+    p.x += p.vx * dt;
+    p.y += p.vy * dt;
+    p.vx *= 0.98; p.vy *= 0.98;
+    p.life -= dt*1000;
+    if (p.life <= 0) particles.splice(i,1);
+  }
+
+  // clamp player hp
+  if (player.hp <= 0) {
+    // respawn
+    player.hp = player.maxHp;
+    player.x = world.width/2; player.y = world.height/2;
+    enemies.length = 0;
+    treasures.length = 0;
+    bullets.length = 0;
+    particles.length = 0;
+    player.gold = 0;
+  }
+
+  // camera follow
+  cam.w = internalW; cam.h = internalH;
+  cam.x += (player.x - cam.x) * clamp(8*dt, 0, 1);
+  cam.y += (player.y - cam.y) * clamp(8*dt, 0, 1);
+  if (cam.shake > 0) { cam.shake -= 24*dt; if (cam.shake < 0) cam.shake = 0; }
+
+  // update UI text
+  document.getElementById('stats').innerText = `HP: ${Math.floor(player.hp)}  Gold: ${Math.floor(player.gold)}  Enemies: ${enemies.length}`;
+
+}
+
+// render loop (high-quality)
+function render() {
+  // clear
+  ctx.clearRect(0,0,canvas.width,canvas.height);
+
+  // camera transform: draw world with camera centered on cam.x/cam.y
+  ctx.save();
+  // apply camera shake
+  const shakeX = (Math.random()*2-1) * cam.shake;
+  const shakeY = (Math.random()*2-1) * cam.shake;
+  ctx.translate(-Math.floor(cam.x - cam.w/2 + shakeX), -Math.floor(cam.y - cam.h/2 + shakeY));
+
+  // draw background gradient with parallax stars
+  drawBackground();
+
+  // draw treasures (glowing)
+  treasures.forEach(t => {
+    drawGlowCircle(t.x, t.y, t.r*2.2, 'rgba(255,215,80,0.08)');
+    drawHexCoin(t.x, t.y, t.r, '#ffd966');
+  });
+
+  // draw enemies (shaded)
+  enemies.forEach(e => {
+    // soft shadow
+    drawSoftShadow(e.x, e.y, e.r, 0.35);
+    // body
+    const g = ctx.createLinearGradient(e.x-e.r, e.y-e.r, e.x+e.r, e.y+e.r);
+    g.addColorStop(0, shade(e.color, -8));
+    g.addColorStop(1, shade(e.color, 18));
+    ctx.beginPath();
+    ctx.fillStyle = g;
+    ctx.arc(e.x, e.y, e.r, 0, Math.PI*2);
+    ctx.fill();
+    // eye
+    ctx.fillStyle = '#061016';
+    ctx.beginPath(); ctx.arc(e.x - e.r*0.18, e.y - e.r*0.25, e.r*0.22, 0, Math.PI*2); ctx.fill();
+    ctx.fillStyle = '#ffd6e0';
+    ctx.beginPath(); ctx.arc(e.x - e.r*0.2, e.y - e.r*0.27, e.r*0.08, 0, Math.PI*2); ctx.fill();
+  });
+
+  // draw player shadow
+  drawSoftShadow(player.x, player.y, player.r, 0.45);
+
+  // player body with rim light
+  ctx.save();
+  const gPlayer = ctx.createLinearGradient(player.x-player.r, player.y-player.r, player.x+player.r, player.y+player.r);
+  gPlayer.addColorStop(0,'#4fb0ff');
+  gPlayer.addColorStop(1,'#2a6bff');
+  ctx.fillStyle = gPlayer;
+  ctx.beginPath();
+  ctx.arc(player.x, player.y, player.r, 0, Math.PI*2);
+  ctx.fill();
+
+  // rim glow
+  ctx.lineWidth = 6;
+  ctx.strokeStyle = 'rgba(200,240,255,0.28)';
+  ctx.stroke();
+
+  // face / direction marker
+  const tWorld = screenToWorld(mouse.x, mouse.y);
+  const ang = Math.atan2(tWorld.y - player.y, tWorld.x - player.x);
+  ctx.fillStyle = '#021428';
+  ctx.beginPath();
+  ctx.moveTo(player.x + Math.cos(ang)*player.r*0.55, player.y + Math.sin(ang)*player.r*0.55);
+  ctx.arc(player.x, player.y, player.r*0.32, ang - 1.6, ang + 1.6);
+  ctx.closePath();
+  ctx.fill();
+
+  ctx.restore();
+
+  // draw bullets (magic orbs)
+  bullets.forEach(b => {
+    drawGlowCircle(b.x, b.y, b.r*3.2, 'rgba(140,210,255,0.14)');
+    // core
+    ctx.beginPath(); ctx.fillStyle = 'rgba(200,255,255,0.98)'; ctx.arc(b.x, b.y, b.r, 0, Math.PI*2); ctx.fill();
+  });
+
+  // particles (additive)
+  ctx.globalCompositeOperation = 'lighter';
+  particles.forEach(p => {
+    ctx.globalAlpha = Math.max(0, p.life/1000);
+    ctx.beginPath();
+    ctx.fillStyle = p.col || 'rgba(255,255,255,0.9)';
+    ctx.arc(p.x, p.y, p.size || 4, 0, Math.PI*2);
+    ctx.fill();
+  });
+  ctx.globalAlpha = 1;
+  ctx.globalCompositeOperation = 'source-over';
+
+  // minimap in corner (shows player and enemies)
+  drawMiniMap();
+
+  // world border (for aesthetics)
+  ctx.strokeStyle = 'rgba(255,255,255,0.03)';
+  ctx.lineWidth = 6;
+  ctx.strokeRect(0,0,world.width, world.height);
+
+  ctx.restore(); // restore camera transform
+
+  // HUD (drawn in screen space)
+  drawHUD();
+
+  // small vignette
+  drawVignette();
+}
+
+// helper drawing functions
+function drawBackground() {
+  // subtle ground texture
+  const s = 800;
+  for (let y=-s; y<world.height + s; y += s) {
+    for (let x=-s; x<world.width + s; x += s) {
+      ctx.fillStyle = `rgba(6,18,28,${0.04 + ((x+y)%(s*2))/ (s*10)})`;
+      ctx.fillRect(x, y, s, s);
+    }
+  }
+  // parallax stars / particles in far background
+  for (let i=0;i<120;i++){
+    const sx = ((i*79)%world.width) + Math.sin((i+performance.now()/8000))*40;
+    const sy = ((i*131)%world.height) + Math.cos((i+performance.now()/9000))*40;
+    ctx.fillStyle = 'rgba(255,255,255,0.02)';
+    ctx.fillRect(sx, sy, 2, 2);
+  }
+}
+
+function drawSoftShadow(x,y,r, alpha=0.4) {
+  const grd = ctx.createRadialGradient(x, y+ r*0.6, r*0.1, x, y+r*0.6, r*1.7);
+  grd.addColorStop(0, `rgba(0,0,0,${alpha*0.9})`);
+  grd.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = grd;
+  ctx.beginPath(); ctx.ellipse(x, y + r*0.7, r*1.4, r*0.6, 0, 0, Math.PI*2); ctx.fill();
+}
+function drawGlowCircle(x,y,rad, color) {
+  const g = ctx.createRadialGradient(x,y,rad*0.02,x,y,rad);
+  g.addColorStop(0, color);
+  g.addColorStop(1, 'rgba(0,0,0,0)');
+  ctx.fillStyle = g;
+  ctx.beginPath(); ctx.arc(x,y,rad,0,Math.PI*2); ctx.fill();
+}
+function drawHexCoin(x,y,r,color) {
+  // hex background
+  ctx.save();
+  ctx.translate(x,y);
+  ctx.rotate((x+y)*0.001);
+  ctx.fillStyle = color;
+  ctx.beginPath();
+  for (let i=0;i<6;i++){
+    const a = Math.PI*2*(i/6);
+    const px = Math.cos(a)*r, py = Math.sin(a)*r;
+    if (i===0) ctx.moveTo(px,py); else ctx.lineTo(px,py);
+  }
+  ctx.closePath();
+  ctx.fill();
+  // coin inner shine
+  ctx.fillStyle = 'rgba(255,255,255,0.12)';
+  ctx.beginPath(); ctx.arc( -r*0.15, -r*0.25, r*0.45,0,Math.PI*2); ctx.fill();
+  ctx.restore();
+}
+
+function drawHUD() {
+  // scale HUD to internal canvas coords (top-left)
+  ctx.save();
+  ctx.setTransform(1,0,0,1,0,0); // screen space = internal canvas pixels
+  // simple health bar
+  const barW = 660, barH = 28;
+  const px = 40, py = 40;
+  // background
+  roundRect(ctx, px-4, py-6, barW+8, barH+12, 12, true, false, 'rgba(6,8,12,0.45)');
+  // bar bg
+  ctx.fillStyle = '#142334';
+  roundRect(ctx, px, py, barW, barH, 8, true, false);
+  // bar fill
+  const fill = clamp(player.hp / player.maxHp, 0, 1);
+  const grad = ctx.createLinearGradient(px, py, px+barW, py);
+  grad.addColorStop(0, '#ff7a7a'); grad.addColorStop(0.5, '#ffa07a'); grad.addColorStop(1,'#ffd27a');
+  ctx.fillStyle = grad;
+  roundRect(ctx, px+2, py+2, (barW-4)*fill, barH-4, 8, true, false);
+  // hp text
+  ctx.fillStyle = '#e9fbff';
+  ctx.font = 'bold 42px Inter, Arial';
+  ctx.fillText(`HP ${Math.floor(player.hp)}/${player.maxHp}`, px + barW + 24, py + 22);
+
+  // gold and status
+  ctx.fillStyle = '#ffe9a4';
+  ctx.font = '36px Inter, Arial';
+  ctx.fillText(`Gold: ${Math.floor(player.gold)}`, px, py + 90);
+
+  // pause overlay
+  if (paused) {
+    ctx.fillStyle = 'rgba(2,6,12,0.64)';
+    ctx.fillRect(0,0,canvas.width, canvas.height);
+    ctx.fillStyle = '#fff';
+    ctx.font = '120px Inter, Arial';
+    ctx.textAlign = 'center';
+    ctx.fillText('PAUSED', canvas.width/2, canvas.height/2);
+    ctx.textAlign = 'start';
+  }
+
+  ctx.restore();
+}
+
+function drawVignette() {
+  const w = canvas.width, h = canvas.height;
+  const grad = ctx.createRadialGradient(cam.x, cam.y, Math.min(w,h)*0.2, cam.x, cam.y, Math.max(w,h)*0.8);
+  grad.addColorStop(0, 'rgba(0,0,0,0)');
+  grad.addColorStop(1, 'rgba(0,0,0,0.26)');
+  ctx.fillStyle = grad;
+  ctx.fillRect(0,0,canvas.width, canvas.height);
+}
+
+function drawMiniMap() {
+  const mmW = 420, mmH = 220;
+  const pad = 40;
+  const sx = canvas.width - mmW - pad, sy = pad;
+  ctx.save();
+  ctx.setTransform(1,0,0,1,0,0);
+  // background
+  roundRect(ctx, sx-6, sy-6, mmW+12, mmH+12, 10, true, false, 'rgba(0,0,0,0.45)');
+  roundRect(ctx, sx, sy, mmW, mmH, 8, true, false, 'rgba(10,18,28,0.65)');
+  // small map scaled
+  const scaleX = mmW / world.width;
+  const scaleY = mmH / world.height;
+  // draw treasures
+  treasures.forEach(t => {
+    ctx.fillStyle = '#ffd966';
+    ctx.beginPath(); ctx.arc(sx + t.x*scaleX, sy + t.y*scaleY, 6,0,Math.PI*2); ctx.fill();
+  });
+  // draw enemies
+  enemies.forEach(e => {
+    ctx.fillStyle = '#ff6b6b';
+    ctx.beginPath(); ctx.arc(sx + e.x*scaleX, sy + e.y*scaleY, 6,0,Math.PI*2); ctx.fill();
+  });
+  // player
+  ctx.fillStyle = '#7fe7ff';
+  ctx.beginPath(); ctx.arc(sx + player.x*scaleX, sy + player.y*scaleY, 8,0,Math.PI*2); ctx.fill();
+
+  // camera rectangle indicator
+  ctx.strokeStyle = 'rgba(255,255,255,0.08)';
+  ctx.lineWidth = 2;
+  ctx.strokeRect(sx + (cam.x - cam.w/2)*scaleX, sy + (cam.y - cam.h/2)*scaleY, cam.w*scaleX, cam.h*scaleY);
+
+  ctx.restore();
+}
+
+function roundRect(ctx, x, y, w, h, r, fill=true, stroke=true, fillStyle) {
+  if (fillStyle) ctx.fillStyle = fillStyle;
+  ctx.beginPath();
+  ctx.moveTo(x+r, y);
+  ctx.arcTo(x+w, y, x+w, y+h, r);
+  ctx.arcTo(x+w, y+h, x, y+h, r);
+  ctx.arcTo(x, y+h, x, y, r);
+  ctx.arcTo(x, y, x+w, y, r);
+  ctx.closePath();
+  if (fill) ctx.fill();
+  if (stroke) ctx.stroke();
+}
+
+// small utility to darken/lighten color strings like hsl/rgb
+function shade(color, percent) {
+  // simple parser for hex or hsl fallback - we use mostly hsl strings
+  return color;
+}
+
+/* -------------------------
+   Main loop
+   ------------------------- */
+function loop(now) {
+  const dt = Math.min(1/30, (now - lastTime) / 1000); // clamp dt a bit for stability
+  lastTime = now;
+  update(dt);
+  render();
+  requestAnimationFrame(loop);
+}
+
+// helper to spawn some initial content
+for (let i=0;i<6;i++) spawnEnemy();
+for (let i=0;i<5;i++) spawnTreasure(rand(300, world.width-300), rand(300, world.height-300));
+
+// ensure camera starts centered
+cam.x = player.x; cam.y = player.y;
+
+requestAnimationFrame(loop);
+
+// ensure mouse initial coords to center of screen
+(function initMouseCenter(){
+  const rect = canvas.getBoundingClientRect();
+  mouse.x = rect.width/2 * (canvas.width / rect.width);
+  mouse.y = rect.height/2 * (canvas.height / rect.height);
+})();
+
+</script>
+</body>
+</html>
